@@ -1,0 +1,26 @@
+.TH SONY-RX100-SECURE-BOOT 1 "December 2026" "sony-rx100-webcam"
+.SH NAME
+sony-rx100-secure-boot \- guide enrollment of the local akmods key for the Sony V4L2 webcam
+.SH SYNOPSIS
+.B sony-rx100-secure-boot
+.RB [ \-\-status ]
+.SH DESCRIPTION
+Run the assistant in a terminal or open it from the application menu.
+It checks Secure Boot, pending key enrollments and the signature of the
+v4l2loopback module for the running kernel. Administrative access via
+sudo is needed to read the local akmods certificate.
+.PP
+When enrollment is appropriate the assistant shows the certificate
+fingerprint and asks for confirmation. Set a one-time password at the
+mokutil prompt. At the next boot choose Enroll MOK, Continue and Yes,
+enter that password using the US keyboard layout, then choose Reboot.
+.SH OPTIONS
+.TP
+.B \-\-status
+Print enrollment status without requesting a key import.
+.SH FILES
+.I /etc/pki/akmods/certs/public_key.der
+.br
+.I /usr/share/doc/akmods/README.secureboot
+.SH SEE ALSO
+.BR mokutil (1)

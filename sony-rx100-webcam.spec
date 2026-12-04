@@ -1,5 +1,5 @@
 Name:           sony-rx100-webcam
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        On-demand USB webcam for the Sony RX100 VII
 License:        LicenseRef-Undeclared
@@ -8,6 +8,7 @@ Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.
 BuildArch:      noarch
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  python3
+BuildRequires:  desktop-file-utils
 %{?systemd_requires}
 Requires:       gphoto2
 Requires:       gstreamer1 >= 1.26
@@ -33,6 +34,11 @@ Requires:       akmod-v4l2loopback
 Requires:       v4l2loopback >= 0.13
 Requires:       v4l2-relayd >= 0.2.0
 Requires:       kmod
+# Notify.Notification.get_activation_app_launch_context for Wayland.
+Requires:       libnotify >= 0.8.7
+Requires:       mokutil
+Requires:       openssl
+Requires:       sudo
 Requires:       systemd-udev
 %{?systemd_requires}
 
@@ -50,6 +56,9 @@ The kernel module and video relay are distributed by RPM Fusion Free.
 install -Dpm0755 core/sony-rx100-camera-service %{buildroot}%{_libexecdir}/%{name}/sony-rx100-camera-service
 install -Dpm0644 core/sony-rx100-webcam.service %{buildroot}%{_userunitdir}/sony-rx100-webcam.service
 install -Dpm0755 v4l2/sony-rx100-v4l2 %{buildroot}%{_libexecdir}/%{name}/sony-rx100-v4l2
+install -Dpm0755 v4l2/sony-rx100-secure-boot %{buildroot}%{_bindir}/sony-rx100-secure-boot
+install -Dpm0644 v4l2/sony-rx100-secure-boot.1 %{buildroot}%{_mandir}/man1/sony-rx100-secure-boot.1
+install -Dpm0644 v4l2/io.github.varyagnord.SonyRx100SecureBoot.desktop %{buildroot}%{_datadir}/applications/io.github.varyagnord.SonyRx100SecureBoot.desktop
 install -Dpm0644 v4l2/sony-rx100-v4l2-relay.service %{buildroot}%{_userunitdir}/sony-rx100-v4l2-relay.service
 install -Dpm0644 v4l2/sony-rx100-v4l2-node.service %{buildroot}%{_unitdir}/sony-rx100-v4l2-node.service
 install -Dpm0644 v4l2/70-sony-rx100-v4l2.rules %{buildroot}%{_udevrulesdir}/70-sony-rx100-v4l2.rules
@@ -60,9 +69,11 @@ echo 'enable sony-rx100-v4l2-node.service' > %{buildroot}%{_presetdir}/85-sony-r
 
 %check
 python3 -c 'from pathlib import Path; import sys; [compile(Path(p).read_text(), p, "exec") for p in sys.argv[1:]]' core/sony-rx100-camera-service v4l2/sony-rx100-v4l2
+python3 -B tests/test_secure_boot.py
+desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.varyagnord.SonyRx100SecureBoot.desktop
 
-# Presets cover the next login. Also activate a newly installed unit for
-# already-running graphical sessions that have enabled it.
+# Presets cover the next login. Apply the requested operation to enabled
+# services in existing graphical sessions as well.
 %define start_graphical_unit() %{expand:
 if [ -d /run/systemd/system ]; then
     for uid in $(loginctl list-users --no-legend --no-pager | awk '{print $1}'); do
@@ -70,7 +81,7 @@ if [ -d /run/systemd/system ]; then
         if systemctl --user -M "$uid@" is-active --quiet graphical-session.target 2>/dev/null; then
             systemctl --user -M "$uid@" daemon-reload || continue
             if systemctl --user -M "$uid@" is-enabled --quiet %1; then
-                systemctl --user -M "$uid@" start --no-block %1 || :
+                systemctl --user -M "$uid@" %2 --no-block %1 || :
             fi
         fi
     done
@@ -95,10 +106,10 @@ fi}
 %systemd_user_postun sony-rx100-v4l2-relay.service
 
 %posttrans
-%start_graphical_unit sony-rx100-webcam.service
+%start_graphical_unit sony-rx100-webcam.service start
 
 %posttrans v4l2
-%start_graphical_unit sony-rx100-v4l2-relay.service
+%start_graphical_unit sony-rx100-v4l2-relay.service restart
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || :
     udevadm control --reload || :
@@ -117,6 +128,9 @@ fi
 
 %files v4l2
 %doc README.md
+%{_bindir}/sony-rx100-secure-boot
+%{_mandir}/man1/sony-rx100-secure-boot.1*
+%{_datadir}/applications/io.github.varyagnord.SonyRx100SecureBoot.desktop
 %{_libexecdir}/%{name}/sony-rx100-v4l2
 %{_userunitdir}/sony-rx100-v4l2-relay.service
 %{_unitdir}/sony-rx100-v4l2-node.service
@@ -125,5 +139,8 @@ fi
 %{_presetdir}/85-sony-rx100-v4l2.preset
 
 %changelog
+* Fri Dec 04 2026 Varyag Nord <varyagnord@users.noreply.github.com> - 0.2.0-1
+- Guide local akmods key enrollment when Secure Boot blocks the V4L2 bridge.
+
 * Fri Dec 04 2026 Varyag Nord <varyagnord@users.noreply.github.com> - 0.1.0-1
 - Package the PipeWire camera and optional on-demand Video4Linux bridge.

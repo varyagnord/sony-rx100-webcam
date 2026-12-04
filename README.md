@@ -9,8 +9,8 @@
 Для OBS и приложений с поддержкой камер PipeWire достаточно одного RPM.
 
 ```bash
-release=https://github.com/varyagnord/sony-rx100-webcam/releases/download/v0.1.0
-sudo dnf install "$release/sony-rx100-webcam-0.1.0-1.fc45.noarch.rpm"
+release=https://github.com/varyagnord/sony-rx100-webcam/releases/download/v0.2.0
+sudo dnf install "$release/sony-rx100-webcam-0.2.0-1.fc45.noarch.rpm"
 ```
 
 В OBS добавьте **Устройство захвата видео (PipeWire)** и выберите **Sony-RX100-VII**. Служба отслеживает USB автоматически при входе в графический сеанс. Если камера была включена до входа, служба также её обнаружит.
@@ -21,37 +21,31 @@ sudo dnf install "$release/sony-rx100-webcam-0.1.0-1.fc45.noarch.rpm"
 
 ```bash
 sudo dnf install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
-release=https://github.com/varyagnord/sony-rx100-webcam/releases/download/v0.1.0
-sudo dnf install "$release/sony-rx100-webcam-0.1.0-1.fc45.noarch.rpm" \
-                 "$release/sony-rx100-webcam-v4l2-0.1.0-1.fc45.noarch.rpm"
+release=https://github.com/varyagnord/sony-rx100-webcam/releases/download/v0.2.0
+sudo dnf install "$release/sony-rx100-webcam-0.2.0-1.fc45.noarch.rpm" \
+                 "$release/sony-rx100-webcam-v4l2-0.2.0-1.fc45.noarch.rpm"
 ```
 
 При подключении камеры появляется **/dev/sony-rx100-vii**. Это ссылка на выделенный системой **/dev/videoN**. В приложении выбирайте **Sony RX100 VII (V4L2)**. Поток проходит через ту же камеру PipeWire, поэтому два приложения могут использовать одну USB-сессию.
 
 ### Если включён Secure Boot
 
-Для V4L2 ядру нужен доверенный модуль `v4l2loopback`. Проверьте состояние подписи и попробуйте загрузить модуль.
+Для камеры PipeWire достаточно подключить Sony. Для устройства V4L2 Fedora должна доверять подписи модуля `v4l2loopback`. Если локальный ключ akmods уже зарегистрирован, камера подключится автоматически.
 
-```bash
-mokutil --sb-state
-sudo mokutil --test-key /etc/pki/akmods/certs/public_key.der
-sudo modprobe v4l2loopback
-```
+Если ядро отклонит подпись, на рабочем столе появится уведомление. Нажмите **Настроить**. Мастер также доступен из меню приложений под именем **Sony RX100 VII — настройка Secure Boot**. Вводить команды вручную не требуется.
 
-Если загрузка завершилась сообщением `Key was rejected by service` и вы решили доверять модулям, подписанным локальным ключом akmods, запустите импорт его публичного сертификата. Выберите одноразовый пароль в терминале.
+1. Мастер проверит, что модуль подписан локальным ключом akmods, и покажет отпечаток сертификата. Подтвердите запрос, если доверяете модулям, подписанным этим ключом.
+2. Задайте одноразовый пароль и повторите его. На экране следующей загрузки используется английская раскладка.
+3. Когда вам будет удобно, перезагрузите компьютер. На синем экране выберите **Enroll MOK → Continue → Yes**, введите тот же пароль и выберите **Reboot**. После загрузки Fedora служба обнаружит подключённую Sony.
 
-```bash
-sudo mokutil --import /etc/pki/akmods/certs/public_key.der
-```
+Ключ создаётся локально на каждом компьютере. Подтверждение нужно один раз для этого ключа. Обновления RPM и сборка модулей для новых ядер используют уже зарегистрированный ключ akmods, пока он сохраняется. Порядок регистрации описан в `/usr/share/doc/akmods/README.secureboot`. Для проверки состояния можно выполнить `sony-rx100-secure-boot --status`.
 
-При следующей перезагрузке в меню MOK выберите **Enroll MOK → Continue → Yes**, введите пароль и завершите перезагрузку. При ошибке `Module not found` проверьте наличие пакета разработки для текущего ядра и соберите модуль.
+Если мастер сообщает, что модуль для текущего ядра отсутствует, дождитесь завершения сборки akmods. Если сборка не удалась, установите заголовки для запущенного ядра и повторите её.
 
 ```bash
 sudo dnf install "kernel-devel-$(uname -r)"
 sudo akmods --force --kernels "$(uname -r)" --akmod v4l2loopback
 ```
-
-Подробности регистрации ключа приведены в `/usr/share/doc/akmods/README.secureboot`. Базовый пакет PipeWire работает с включённым Secure Boot без регистрации ключа.
 
 ## Диагностика
 
@@ -73,12 +67,12 @@ readlink -e /dev/sony-rx100-vii
 
 ## Сборка
 
-На Fedora установите `rpm-build`, `python3` и `systemd-rpm-macros`. В клоне репозитория выполните:
+На Fedora установите `rpm-build`, `python3`, `systemd-rpm-macros` и `desktop-file-utils`. В клоне репозитория выполните:
 
 ```bash
-git archive --prefix=sony-rx100-webcam-0.1.0/ --format=tar.gz \
-  -o /tmp/sony-rx100-webcam-0.1.0.tar.gz v0.1.0
-rpmbuild -ta /tmp/sony-rx100-webcam-0.1.0.tar.gz
+git archive --prefix=sony-rx100-webcam-0.2.0/ --format=tar.gz \
+  -o /tmp/sony-rx100-webcam-0.2.0.tar.gz v0.2.0
+rpmbuild -ta /tmp/sony-rx100-webcam-0.2.0.tar.gz
 ```
 
 Результат включает основной RPM, подпакет V4L2 и исходный RPM. Для удаления используйте `sudo dnf remove sony-rx100-webcam`. DNF также предложит удалить установленный подпакет V4L2.

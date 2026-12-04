@@ -1,0 +1,199 @@
+#!/usr/bin/python3 -I
+"""Guide enrollment of the local akmods key for the Sony V4L2 bridge."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+MOKUTIL = "/usr/bin/mokutil"
+CERT = Path("/etc/pki/akmods/certs/public_key.der")
+PROGRAM = "/usr/bin/sony-rx100-secure-boot"
+DESKTOP = "/usr/share/applications/io.github.varyagnord.SonyRx100SecureBoot.desktop"
+LOCALE = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(k)), "")
+
+
+def tr(en, ru):
+    return ru if LOCALE.lower().startswith("ru") else en
+
+
+def probe(*args):
+    result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env={**os.environ, "LC_ALL": "C"}, stdin=subprocess.DEVNULL)
+    return result.returncode, result.stdout.strip()
+
+
+def state():
+    if not Path("/sys/firmware/efi").is_dir():
+        return "disabled"
+    _, output = probe(MOKUTIL, "--sb-state")
+    if "SecureBoot disabled" in output.splitlines() or "SecureBoot validation is disabled in shim" in output.splitlines():
+        return "disabled"
+    if "SecureBoot enabled" not in output.splitlines():
+        raise ValueError(output or "mokutil --sb-state")
+    if not CERT.is_file():
+        return "missing"
+    _, output = probe(MOKUTIL, "--test-key", str(CERT))
+    if output == f"{CERT} is already in the enrollment request":
+        return "pending"
+    if output in (f"{CERT} is already enrolled", f"{CERT} is already in db",
+                  f"{CERT} is already in the built-in trusted keyring"):
+        return "trusted"
+    if output != f"{CERT} is not enrolled":
+        raise ValueError(output or "mokutil --test-key")
+    # Do not change the password or contents of another pending enrollment.
+    rc, output = probe(MOKUTIL, "--list-new")
+    if rc:
+        raise ValueError(output or "mokutil --list-new")
+    if output:
+        return "other-pending"
+    rc, key_id = probe("/usr/bin/modinfo", "-F", "sig_key", "v4l2loopback")
+    if rc:
+        return "no-module"
+    rc, cert_serial = probe("/usr/bin/openssl", "x509", "-inform", "DER", "-in", str(CERT),
+                            "-noout", "-serial")
+    if rc or not re.fullmatch(r"serial=[0-9A-Fa-f]+", cert_serial):
+        raise ValueError(cert_serial or "openssl x509 -serial")
+    # Kernel sign-file uses the X.509 serial as the PKCS#7 signer identifier.
+    key_id = key_id.replace(":", "")
+    if not re.fullmatch(r"[0-9A-Fa-f]+", key_id) or int(key_id, 16) != int(cert_serial[7:], 16):
+        return "different-signer"
+    return "available"
+
+
+NEXT_BOOT = tr(
+    "When ready, restart Fedora. On the blue MOK screen choose Enroll MOK → Continue → Yes, "
+    "enter the one-time password (US keyboard layout), then choose Reboot.",
+    "Когда будете готовы, перезагрузите Fedora. На синем экране выберите Enroll MOK → Continue → Yes, "
+    "введите разовый пароль (английская раскладка) и выберите Reboot.")
+MESSAGES = {
+    "disabled": tr("Secure Boot validation is inactive. No enrollment is needed.",
+                   "Проверка Secure Boot выключена. Регистрация ключа не требуется."),
+    "missing": tr("The akmods certificate is missing. Check akmods.service and /usr/share/doc/akmods/README.secureboot.",
+                  "Сертификат akmods отсутствует. Проверьте akmods.service и /usr/share/doc/akmods/README.secureboot."),
+    "pending": tr("Enrollment of the akmods key is pending.", "Ключ akmods уже ожидает подтверждения.") + "\n" + NEXT_BOOT,
+    "trusted": tr("The local akmods key is already trusted.", "Локальный ключ akmods уже зарегистрирован."),
+    "other-pending": tr("Another MOK enrollment is pending. Complete that request before running this assistant again.",
+                        "Другой ключ уже ожидает регистрации в MOK. Завершите её и снова запустите мастер."),
+    "no-module": tr("v4l2loopback is unavailable for the running kernel. Check the akmods build, then try again.",
+                    "Модуль v4l2loopback для текущего ядра отсутствует. Проверьте сборку akmods и снова запустите мастер."),
+    "different-signer": tr("The module signature does not match the local akmods certificate. Check the module build and signing key.",
+                           "Подпись модуля не соответствует сертификату akmods. Проверьте сборку модуля и ключ подписи."),
+    "available": tr("The local akmods key can be enrolled to load v4l2loopback with Secure Boot enabled.",
+                    "Чтобы загрузить v4l2loopback при включённом Secure Boot, можно зарегистрировать локальный ключ akmods."),
+}
+
+
+def assist(status_only):
+    current = state()
+    print(MESSAGES[current], flush=True)
+    if current != "available" or status_only:
+        return 0
+    digest = hashlib.sha256(CERT.read_bytes()).hexdigest().upper()
+    print(f"{CERT}\nSHA-256: {digest}")
+    print(tr("Enrolling this key allows Fedora to load modules signed with it. mokutil will ask you to set "
+             "a one-time password and confirm it.",
+             "Fedora сможет загружать модули, подписанные этим ключом. mokutil попросит задать разовый пароль и повторить его."))
+    answer = input(tr("Request enrollment? [y/N] ", "Запросить регистрацию? [д/Н] "))
+    if answer.strip().lower() not in ("y", "yes", "д", "да"):
+        return 0
+    current = state()
+    if current != "available":
+        print(MESSAGES[current])
+        return 0
+    if hashlib.sha256(CERT.read_bytes()).hexdigest().upper() != digest:
+        print(tr("The akmods certificate changed. Run the assistant again.",
+                 "Сертификат akmods изменился. Запустите мастер ещё раз."), file=sys.stderr)
+        return 1
+    # Inherit the controlling terminal; the assistant never handles the MOK password.
+    result = subprocess.run([MOKUTIL, "--import", str(CERT)])
+    if result.returncode:
+        return result.returncode
+    current = state()
+    print(MESSAGES[current])
+    return 0 if current in ("pending", "trusted") else 1
+
+
+def desktop_notice():
+    import gi
+    gi.require_version("Notify", "0.7")
+    from gi.repository import GioUnix, GLib, Notify
+
+    stamp = Path(os.environ["XDG_RUNTIME_DIR"]) / "sony-rx100-secure-boot-notified"
+    if stamp.exists():
+        return 0
+    Notify.init("Sony RX100 VII")
+    loop = GLib.MainLoop()
+    message = tr("The kernel rejected the V4L2 module signature. Open “Sony RX100 VII — Secure Boot” from your application menu.",
+                 "Ядро отклонило подпись модуля V4L2. В меню приложений откройте «Sony RX100 VII — настройка Secure Boot».")
+    notification = Notify.Notification.new("Sony RX100 VII", message, "camera-photo")
+    notification.set_hint("desktop-entry", GLib.Variant("s", Path(DESKTOP).stem))
+    actions = "actions" in (Notify.get_server_caps() or [])
+
+    def open_assistant(notice, action, data):
+        try:
+            app = GioUnix.DesktopAppInfo.new_from_filename(DESKTOP)
+            if app is None:
+                raise OSError(DESKTOP)
+            app.launch([], notice.get_activation_app_launch_context())
+        except (OSError, GLib.Error) as error:
+            print(error, file=sys.stderr)
+        finally:
+            loop.quit()
+
+    if actions:
+        notification.add_action("setup", tr("Set up", "Настроить"), open_assistant, None)
+        notification.connect("closed", lambda notice: loop.quit())
+    try:
+        notification.show()
+        stamp.touch()
+        if actions:
+            loop.run()
+    except GLib.Error as error:
+        print(error, file=sys.stderr)
+        return 1
+    finally:
+        Notify.uninit()
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--status", action="store_true", help="show current status without requesting enrollment")
+    modes.add_argument("--desktop", action="store_true", help="keep the launcher's terminal open to read the result")
+    modes.add_argument("--notify", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.notify:
+        if os.geteuid() == 0 or not os.environ.get("XDG_RUNTIME_DIR"):
+            return 2
+        return desktop_notice()
+    if not args.status and not sys.stdin.isatty():
+        print(tr("Run the assistant in a terminal, or use --status.", "Запустите мастер в терминале или укажите --status."), file=sys.stderr)
+        return 2
+    try:
+        if os.geteuid() == 0:
+            return assist(args.status)
+        # akmods certificates can reside in a root-readable directory. Never run a
+        # user-provided executable or arguments other than these fixed options as root.
+        sudo = ["/usr/bin/sudo"] if sys.stdin.isatty() else ["/usr/bin/sudo", "-n"]
+        return subprocess.call(sudo + [PROGRAM] + (["--status"] if args.status else []))
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        return 1
+    finally:
+        if args.desktop and sys.stdin.isatty():
+            try:
+                input(tr("Press Enter to close. ", "Нажмите Enter, чтобы закрыть окно. "))
+            except (EOFError, KeyboardInterrupt):
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

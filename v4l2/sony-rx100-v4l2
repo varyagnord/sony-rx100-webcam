@@ -18,6 +18,7 @@ DEVICE = Path("/dev/sony-rx100-vii")
 RUNTIME = Path("/run/sony-rx100-v4l2")
 OWNER = RUNTIME / "device"
 READY = RUNTIME / "ready"
+KEY_REJECTED = RUNTIME / "key-rejected"
 CTL = "/usr/bin/v4l2loopback-ctl"
 CAPS = "video/x-raw,format=YUY2,width=1024,height=576,framerate=30/1"
 
@@ -47,7 +48,19 @@ class Node:
         device = owned_node()
         if present:
             if not device:
-                subprocess.run(["/usr/bin/modprobe", "v4l2loopback"], check=True)
+                load = subprocess.run(["/usr/bin/modprobe", "v4l2loopback"], text=True,
+                                      stderr=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"})
+                if load.returncode:
+                    if any(reason in load.stderr for reason in
+                           ("Key was rejected by service", "Required key not available")):
+                        if KEY_REJECTED.exists():
+                            # Retry a possibly rebuilt module without logging the same refusal again.
+                            return 30
+                        KEY_REJECTED.touch()
+                    else:
+                        KEY_REJECTED.unlink(missing_ok=True)
+                    raise ValueError(load.stderr.strip() or f"modprobe exited with {load.returncode}")
+                KEY_REJECTED.unlink(missing_ok=True)
                 result = subprocess.run([CTL, "add", "-x", "1", "-n", LABEL],
                                         check=True, stdout=subprocess.PIPE, text=True)
                 name = Path(result.stdout.strip()).name
@@ -64,6 +77,7 @@ class Node:
                 READY.touch()
             return None
 
+        KEY_REJECTED.unlink(missing_ok=True)
         READY.unlink(missing_ok=True)
         if device:
             # The kernel keeps a busy device alive until the last application closes it.
@@ -83,8 +97,32 @@ class Node:
 class Relay:
     def __init__(self):
         self.process = None
+        self.next_notice = 0
+
+    def notify_signature_failure(self):
+        # A session can survive service restarts and USB reconnections.
+        now = time.monotonic()
+        if now < self.next_notice:
+            return
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if not runtime:
+            return
+        stamp = Path(runtime) / "sony-rx100-secure-boot-notified"
+        if stamp.exists():
+            return
+        self.next_notice = now + 300
+        try:
+            # The user manager launches the normal desktop assistant outside this
+            # relay's NoNewPrivileges sandbox. Notification actions never block capture.
+            subprocess.run(["/usr/bin/systemd-run", "--user", "--collect", "--quiet", "--no-block",
+                            "--unit=sony-rx100-secure-boot-notice", "--property=PartOf=graphical-session.target",
+                            "--property=ExitType=cgroup", "/usr/bin/sony-rx100-secure-boot", "--notify"], timeout=5)
+        except subprocess.TimeoutExpired:
+            return
 
     def update(self, present):
+        if present and KEY_REJECTED.exists():
+            self.notify_signature_failure()
         if self.process is not None and self.process.poll() is not None:
             self.process = None
             return 2

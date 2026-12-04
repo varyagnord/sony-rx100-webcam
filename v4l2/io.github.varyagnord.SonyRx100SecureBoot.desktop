@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sony RX100 VII — Secure Boot
+Name[ru]=Sony RX100 VII — настройка Secure Boot
+Comment=Set up the local signing key for the Video4Linux webcam
+Comment[ru]=Регистрация локального ключа для веб-камеры Video4Linux
+Exec=/usr/bin/sony-rx100-secure-boot --desktop
+Icon=camera-photo
+Terminal=true
+Categories=Settings;HardwareSettings;
+Keywords=Sony;RX100;webcam;akmods;MOK;V4L2;
