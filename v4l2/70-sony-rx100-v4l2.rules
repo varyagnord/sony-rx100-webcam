@@ -1,0 +1,1 @@
+SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", DEVPATH=="/devices/virtual/video4linux/*", ATTR{name}=="Sony RX100 VII (V4L2)", SYMLINK+="sony-rx100-vii", TAG+="uaccess"

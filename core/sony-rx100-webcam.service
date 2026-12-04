@@ -1,0 +1,17 @@
+[Unit]
+Description=Sony RX100 VII USB webcam
+Wants=pipewire.service
+After=pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/sony-rx100-webcam/sony-rx100-camera-service
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=5s
+KillMode=mixed
+NoNewPrivileges=true
+
+[Install]
+WantedBy=graphical-session.target

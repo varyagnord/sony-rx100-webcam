@@ -1,0 +1,15 @@
+[Unit]
+Description=Sony RX100 VII on-demand PipeWire to V4L2 relay
+After=sony-rx100-webcam.service pipewire.service
+PartOf=sony-rx100-webcam.service graphical-session.target
+
+[Service]
+ExecStart=/usr/libexec/sony-rx100-webcam/sony-rx100-v4l2 relay
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+KillMode=mixed
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=sony-rx100-webcam.service

@@ -1,0 +1,250 @@
+#!/usr/bin/python3
+
+import json
+import os
+import signal
+import subprocess
+import sys
+
+import gi
+import pyudev
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, GLibUnix, Gst
+
+
+NODE_NAME = "sony-rx100-vii"
+FRAME_RATE = 30
+FRAME_CAPS = "video/x-raw,format=YUY2,width=1024,height=576"
+FRAME_DURATION = Gst.SECOND // FRAME_RATE
+
+
+class SonyWebcam:
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.context = pyudev.Context()
+        self.usb_monitor = pyudev.Monitor.from_netlink(self.context)
+        self.usb_monitor.filter_by("usb")
+        self.usb_monitor.start()
+        GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, self.usb_monitor.fileno(),
+                            GLib.IO_IN, self.usb_changed)
+
+        self.graph = Gio.Subprocess.new(["/usr/bin/pw-dump", "--monitor", "--no-colors"],
+                                        Gio.SubprocessFlags.STDOUT_PIPE)
+        self.graph_pipe = self.graph.get_stdout_pipe()
+        self.graph_data = b""
+
+        self.port = None
+        self.publisher = None
+        self.source = None
+        self.node_id = None
+        self.client_ids = set()
+        self.camera = None
+        self.decoder = None
+        self.latest_frame = None
+        self.standby = Gst.Buffer.new_wrapped(b"\x10\x80" * (1024 * 576))
+        self.frame_timer = 0
+        self.retry_timer = 0
+        self.failed = False
+
+    def run(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, self.loop.quit)
+        self.read_graph()
+        try:
+            self.refresh_usb()
+            self.loop.run()
+        finally:
+            self.unpublish()
+            self.graph.force_exit()
+        return int(self.failed)
+
+    def usb_changed(self, _fd, _condition):
+        while self.usb_monitor.poll(0) is not None:
+            pass
+        self.refresh_usb()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_usb(self):
+        ports = {
+            f"usb:{device.properties['BUSNUM']},{device.properties['DEVNUM']}"
+            for device in self.context.list_devices(subsystem="usb", DEVTYPE="usb_device")
+            if (device.properties.get("ID_VENDOR_ID"), device.properties.get("ID_MODEL_ID"))
+            == ("054c", "0cae")
+            and device.attributes.get("authorized") == b"1"
+        }
+        port = self.port if self.port in ports else min(ports, default=None)
+        if port == self.port:
+            return
+        self.unpublish()
+        self.port = port
+        if port is not None:
+            self.publish()
+
+    def publish(self):
+        self.publisher = Gst.parse_launch(
+            "appsrc name=frames is-live=true do-timestamp=true format=time max-buffers=2 "
+            f"leaky-type=downstream ! {FRAME_CAPS},framerate={FRAME_RATE}/1 "
+            "! identity drop-allocation=true "
+            '! pipewiresink mode=provide sync=false enable-last-sample=false '
+            f'stream-properties="props,node.name={NODE_NAME},node.description=Sony-RX100-VII,'
+            'media.class=Video/Source,media.role=Camera"'
+        )
+        self.source = self.publisher.get_by_name("frames")
+        bus = self.publisher.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self.publisher_error)
+        self.publisher.set_state(Gst.State.PLAYING)
+        self.send_frame()
+        print(f"Sony connected on {self.port}; waiting for a PipeWire client", flush=True)
+
+    def unpublish(self):
+        self.set_demand(False)
+        if self.publisher is not None:
+            self.publisher.set_state(Gst.State.NULL)
+            self.publisher.get_bus().remove_signal_watch()
+            self.publisher = self.source = self.node_id = None
+
+    def publisher_error(self, _bus, message):
+        error, _detail = message.parse_error()
+        print(f"PipeWire camera: {error.message}", file=sys.stderr)
+        self.failed = True
+        self.loop.quit()
+
+    def read_graph(self):
+        self.graph_pipe.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, None, self.graph_changed)
+
+    def graph_changed(self, stream, result):
+        try:
+            chunk = stream.read_bytes_finish(result).get_data()
+            if not chunk:
+                raise EOFError("PipeWire monitor disconnected")
+
+            # pw-dump emits one top-level JSON array per batch of changes.
+            documents = (self.graph_data + chunk).split(b"\n]\n")
+            self.graph_data = documents.pop()
+            for document in documents:
+                entries = json.loads(document + b"\n]")
+                # The initial snapshot is ordered by object id, not creation time.
+                for entry in entries:
+                    self.update_client(entry)
+                for entry in entries:
+                    self.update_node(entry)
+        except (GLib.Error, EOFError, json.JSONDecodeError) as error:
+            print(f"PipeWire monitor: {error}", file=sys.stderr)
+            self.failed = True
+            self.loop.quit()
+            return
+        self.read_graph()
+
+    def update_client(self, entry):
+        info = entry.get("info")
+        if info is None:
+            self.client_ids.discard(entry["id"])
+        elif entry.get("type") == "PipeWire:Interface:Client":
+            pid = (info.get("props") or {}).get("pipewire.sec.pid")
+            if pid is not None and int(pid) == os.getpid():
+                self.client_ids.add(entry["id"])
+
+    def update_node(self, entry):
+        if self.publisher is None:
+            return
+        info = entry.get("info")
+        if entry.get("type") == "PipeWire:Interface:Node" and info:
+            props = info.get("props") or {}
+            if props.get("node.name") == NODE_NAME and props.get("client.id") in self.client_ids:
+                self.node_id = entry["id"]
+            if entry["id"] == self.node_id and "state" in info:
+                self.set_demand(info["state"] == "running")
+        elif entry["id"] == self.node_id and info is None and entry.get("type") is None:
+            self.node_id = None
+            self.set_demand(False)
+
+    def set_demand(self, active):
+        if active and not self.frame_timer:
+            self.frame_timer = GLib.timeout_add(1000 // FRAME_RATE, self.send_frame)
+            self.start_capture()
+        if not active and self.frame_timer:
+            GLib.source_remove(self.frame_timer)
+            self.frame_timer = 0
+            if self.retry_timer:
+                GLib.source_remove(self.retry_timer)
+                self.retry_timer = 0
+            self.stop_capture()
+
+    def send_frame(self):
+        frame = self.latest_frame or self.standby
+        buffer = Gst.Buffer.new()
+        buffer.copy_into(frame, Gst.BufferCopyFlags.MEMORY, 0, frame.get_size())
+        buffer.duration = FRAME_DURATION
+        self.source.emit("push-buffer", buffer)
+        return GLib.SOURCE_CONTINUE
+
+    def start_capture(self):
+        self.retry_timer = 0
+        try:
+            self.decoder = Gst.parse_launch(
+                "fdsrc name=usbstream is-live=true timeout=5000000 "
+                f"! jpegparse ! jpegdec ! videoconvert ! {FRAME_CAPS} "
+                "! appsink name=receiver emit-signals=true sync=false max-buffers=1 drop=true"
+            )
+            self.camera = subprocess.Popen(
+                ["/usr/bin/gphoto2", "--quiet", "--camera", "Sony DSC-RX100M7 (PC Control)",
+                 "--port", self.port, "--stdout", "--capture-movie"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            )
+        except (GLib.Error, OSError) as error:
+            print(f"Could not start USB capture: {error}", file=sys.stderr)
+            self.failed = True
+            self.loop.quit()
+            return GLib.SOURCE_REMOVE
+        self.decoder.get_by_name("usbstream").set_property("fd", self.camera.stdout.fileno())
+        self.decoder.get_by_name("receiver").connect("new-sample", self.receive_frame)
+        bus = self.decoder.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self.capture_message)
+        self.decoder.set_state(Gst.State.PLAYING)
+        print("Opening Sony live view for a PipeWire client", flush=True)
+        return GLib.SOURCE_REMOVE
+
+    def receive_frame(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is not None:
+            self.latest_frame = sample.get_buffer()
+        return Gst.FlowReturn.OK
+
+    def capture_message(self, _bus, message):
+        if message.type == Gst.MessageType.ERROR:
+            error, _detail = message.parse_error()
+            print(f"Sony live view: {error.message}", file=sys.stderr)
+        elif message.type == Gst.MessageType.ELEMENT:
+            if not message.get_structure().has_name("GstFdSrcTimeout"):
+                return
+            print("Sony live view: no frames received within five seconds", file=sys.stderr)
+        elif message.type != Gst.MessageType.EOS:
+            return
+
+        self.stop_capture()
+        if self.frame_timer and not self.retry_timer:
+            self.retry_timer = GLib.timeout_add_seconds(3, self.start_capture)
+
+    def stop_capture(self):
+        if self.camera is None:
+            return
+        if self.camera.poll() is None:
+            self.camera.send_signal(signal.SIGINT)
+        self.decoder.set_state(Gst.State.NULL)
+        self.decoder.get_bus().remove_signal_watch()
+        try:
+            self.camera.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.camera.kill()
+            self.camera.wait()
+        self.camera.stdout.close()
+        self.decoder = self.camera = self.latest_frame = None
+        print("Sony live view closed", flush=True)
+
+
+if __name__ == "__main__":
+    Gst.init(None)
+    sys.exit(SonyWebcam().run())
